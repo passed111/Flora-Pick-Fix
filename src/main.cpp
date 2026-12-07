@@ -4,14 +4,11 @@
 #include <REX/REX.h>
 
 #include <Windows.h>
-#include <algorithm>
 #include <cctype>
 #include <cstdio>
-#include <cstring>
 #include <mutex>
 #include <unordered_map>
 #include <string>
-#include <vector>
 
 #undef ERROR
 
@@ -35,32 +32,6 @@ namespace
 		g_workshopKeywordsTried = true;
 		REX::INFO("[FloraPickFix] WorkshopItemKeyword lookup: {}", g_workshopItemKeyword ? "ok" : "MISSING");
 	}
-
-	struct RawDetour
-	{
-		std::uintptr_t m_target = 0;
-		std::byte      m_origBytes[5] = {};
-		void*          m_origTrampoline = nullptr;
-
-		bool Install(std::uintptr_t a_target, std::uintptr_t a_hook)
-		{
-			m_target = a_target;
-			std::memcpy(m_origBytes, reinterpret_cast<void*>(a_target), sizeof(m_origBytes));
-			auto&            tramp = REL::GetTrampoline();
-			constexpr size_t kTrampSize = sizeof(m_origBytes) + sizeof(REL::ASM::JMP14);
-			m_origTrampoline = tramp.allocate(kTrampSize);
-			if (!m_origTrampoline)
-				return false;
-			std::memcpy(m_origTrampoline, m_origBytes, sizeof(m_origBytes));
-			REL::ASM::JMP14 jmpBack(a_target + sizeof(m_origBytes));
-			std::memcpy(static_cast<std::byte*>(m_origTrampoline) + sizeof(m_origBytes), &jmpBack, sizeof(jmpBack));
-			return tramp.write_jmp5(a_target, a_hook);
-		}
-
-		template <class F>
-		F* Call() const { return reinterpret_cast<F*>(m_origTrampoline); }
-		explicit operator bool() const { return m_origTrampoline != nullptr; }
-	};
 
 	std::recursive_mutex g_mutex;
 
@@ -145,27 +116,17 @@ namespace
 		return produce && produce->produceItem;
 	}
 
-	bool SetFloraCollisionLayer(RE::TESObjectREFR* a_ref, RE::COL_LAYER , bool a_track)
+	bool SetFloraCollisionLayer(RE::TESObjectREFR* a_ref)
 	{
 		auto* root3D = a_ref->Get3D();
 		if (!root3D) return false;
 		if (!RE::bhkWorld::EnableCollision(root3D, false, true, true)) return false;
 
-		if (a_track) {
+		{
 			std::lock_guard lk(g_mutex);
 			if (g_modifiedRefs.find(a_ref) == g_modifiedRefs.end())
 				g_modifiedRefs[a_ref] = FloraEntry{};
 		}
-		return true;
-	}
-
-	bool RestoreFloraCollisionLayer(RE::TESObjectREFR* a_ref)
-	{
-		auto it = g_modifiedRefs.find(a_ref);
-		if (it == g_modifiedRefs.end()) return false;
-		auto* root3D = a_ref->Get3D();
-		if (root3D)
-			RE::bhkWorld::EnableCollision(root3D, true, true, true);
 		return true;
 	}
 
@@ -185,7 +146,7 @@ namespace
 		const bool workshop = IsWorkshopOwned(a_ref);
 		if (workshop && !g_cfgAffectWorkshop) return;
 
-		if (SetFloraCollisionLayer(a_ref, RE::COL_LAYER::kNonCollidable, true)) {
+		if (SetFloraCollisionLayer(a_ref)) {
 			REX::INFO("[FloraPickFix] harvested 0x{:08X} -> collision disabled{}",
 				a_ref->GetFormID(), workshop ? " (workshop)" : "");
 		}
@@ -241,7 +202,7 @@ namespace
 				return RE::BSEventNotifyControl::kContinue;
 			if (IsWorkshopOwned(ref) && !g_cfgAffectWorkshop)
 				return RE::BSEventNotifyControl::kContinue;
-			if (SetFloraCollisionLayer(ref, RE::COL_LAYER::kNonCollidable, true)) {
+			if (SetFloraCollisionLayer(ref)) {
 				REX::INFO("[FloraPickFix] attach: re-disabled collision on harvested 0x{:08X}",
 					ref->GetFormID());
 			}
@@ -250,35 +211,6 @@ namespace
 	};
 
 	CellAttachSink g_cellAttachSink;
-
-	using ConsoleExecFn = void(const char*);
-	RawDetour g_consoleDetour;
-
-	std::string FirstTokenLower(const char* a_cmd)
-	{
-		std::string s(a_cmd ? a_cmd : "");
-		auto start = s.find_first_not_of(" \t\r\n");
-		if (start == std::string::npos) return {};
-		auto end = s.find_first_of(" \t\r\n", start);
-		std::string tok = s.substr(start, end - start);
-		std::transform(tok.begin(), tok.end(), tok.begin(),
-			[](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-		return tok;
-	}
-
-	std::string GetToken(const char* a_cmd, int a_index)
-	{
-		std::string s(a_cmd ? a_cmd : "");
-		auto start = s.find_first_not_of(" \t\r\n");
-		int idx = 0;
-		while (start != std::string::npos) {
-			auto end = s.find_first_of(" \t\r\n", start);
-			if (idx == a_index) return s.substr(start, end - start);
-			start = s.find_first_not_of(" \t\r\n", end);
-			++idx;
-		}
-		return {};
-	}
 
 	void DumpFloraFlags(RE::TESObjectREFR* a_ref)
 	{
@@ -342,221 +274,6 @@ namespace
 			a_cell->GetFormID(), totalFlora, harvested, skippedWorkshop, alreadyTracked, fixed, no3d, enableFailed);
 	}
 
-	bool FindSwitchIndex(RE::NiAVObject* a_obj, int a_depth, std::uint32_t& a_outIndex)
-	{
-		if (!a_obj || a_depth > 8) return false;
-		if (auto* sw = a_obj->IsSwitchNode()) {
-			a_outIndex = *reinterpret_cast<const std::uint32_t*>(
-				reinterpret_cast<const std::uint8_t*>(sw) + 0x140);
-			return true;
-		}
-		if (auto* node = a_obj->IsNode()) {
-			for (std::uint32_t i = 0; i < node->children.size(); ++i)
-				if (FindSwitchIndex(node->children[i].get(), a_depth + 1, a_outIndex))
-					return true;
-		}
-		return false;
-	}
-
-	void DumpAllFlora(RE::TESObjectCELL* a_cell)
-	{
-		if (!a_cell) return;
-		auto& refs = a_cell->references;
-		int   n = 0;
-		for (std::uint32_t i = 0; i < refs.size(); ++i) {
-			auto* ref = refs[i].get();
-			if (!ref || !IsHarvestableFlora(ref)) continue;
-			auto*       base = ref->GetObjectReference();
-			const char* ed = base ? base->GetFormEditorID() : "?";
-			bool        hasCol = false;
-			std::uint32_t swIdx = 0xFFFFFFFF;
-			bool          hasSwitch = false;
-			if (auto* r3d = ref->Get3D()) {
-				hasCol = RE::bhkUtilFunctions::FindFirstCollisionObject(r3d) != nullptr;
-				hasSwitch = FindSwitchIndex(r3d, 0, swIdx);
-			}
-			REX::INFO("[FloraPickFix] dump 0x{:08X} \"{}\" col={} formFlags=0x{:08X} switch={}/{} harvested(0x{:X})={} workshop={}",
-				ref->GetFormID(), ed, hasCol ? "Y" : "N",
-				ref->GetFormFlags(),
-				hasSwitch ? "Y" : "N", hasSwitch ? static_cast<int>(swIdx) : -1,
-				g_cfgHarvestedFormFlag, IsHarvested(ref) ? "Y" : "N",
-				IsWorkshopOwned(ref) ? "Y" : "N");
-			++n;
-		}
-		REX::INFO("[FloraPickFix] dump: {} harvestable flora in cell", n);
-	}
-
-	const char* LayerName(int l)
-	{
-		switch (l) {
-		case 1: return "Static";
-		case 2: return "AnimStatic";
-		case 4: return "Clutter";
-		case 9: return "Trees";
-		case 10: return "Props";
-		case 11: return "Water";
-		case 15: return "NonCollidable";
-		case 30: return "CharController";
-		case 32: return "DeadBip";
-		case 35: return "CollisionBox";
-		default: return "?";
-		}
-	}
-
-	void DumpColTree(RE::NiAVObject* a_obj, int a_depth, int& a_count)
-	{
-		if (!a_obj) return;
-		if (auto co = a_obj->GetCollisionObject()) {
-			auto*       npc = static_cast<RE::bhkNPCollisionObject*>(co.get());
-			const auto* body = npc->GetBody();
-			const int   layer = body ? static_cast<int>(body->m_collisionFilterInfo & 0x7F) : -1;
-			const char* nm = a_obj->name.empty() ? "(noname)" : a_obj->name.c_str();
-			REX::INFO("    [col d{}] node=\"{}\" layer={}({}) filter=0x{:08X}",
-				a_depth, nm, layer, LayerName(layer),
-				body ? body->m_collisionFilterInfo : 0u);
-			++a_count;
-		}
-		if (auto* node = a_obj->IsNode()) {
-			for (std::uint32_t i = 0; i < node->children.size(); ++i)
-				DumpColTree(node->children[i].get(), a_depth + 1, a_count);
-		}
-	}
-
-	void DumpFloraTrees(RE::TESObjectCELL* a_cell)
-	{
-		if (!a_cell) return;
-		auto& refs = a_cell->references;
-		for (std::uint32_t i = 0; i < refs.size(); ++i) {
-			auto* ref = refs[i].get();
-			if (!ref || !IsHarvestableFlora(ref)) continue;
-			auto* base = ref->GetObjectReference();
-			REX::INFO("[FloraPickFix] tree 0x{:08X} \"{}\"",
-				ref->GetFormID(), base ? base->GetFormEditorID() : "?");
-			int c = 0;
-			DumpColTree(ref->Get3D(), 0, c);
-			REX::INFO("[FloraPickFix]   -> {} collision object(s)", c);
-		}
-	}
-
-	int DisableAllFlora(RE::TESObjectCELL* a_cell)
-	{
-		if (!a_cell) return 0;
-		auto& refs = a_cell->references;
-		int   n = 0;
-		for (std::uint32_t i = 0; i < refs.size(); ++i) {
-			auto* ref = refs[i].get();
-			if (!ref || !IsHarvestableFlora(ref)) continue;
-			auto* r3d = ref->Get3D();
-			if (!r3d) continue;
-			if (RE::bhkWorld::EnableCollision(r3d, false, true, true)) ++n;
-		}
-		return n;
-	}
-
-	int ForceAllFlora(RE::TESObjectCELL* a_cell, RE::COL_LAYER a_layer)
-	{
-		if (!a_cell || !a_cell->GetbhkWorld()) return 0;
-		auto& refs = a_cell->references;
-		int   n = 0;
-		for (std::uint32_t i = 0; i < refs.size(); ++i) {
-			auto* ref = refs[i].get();
-			if (!ref || !IsHarvestableFlora(ref)) continue;
-			if (SetFloraCollisionLayer(ref, a_layer, true)) ++n;
-		}
-		return n;
-	}
-
-	int RestoreAllFlora()
-	{
-		std::lock_guard lk(g_mutex);
-		int             n = 0;
-		std::vector<RE::TESObjectREFR*> refs;
-		refs.reserve(g_modifiedRefs.size());
-		for (auto& p : g_modifiedRefs) refs.push_back(p.first);
-		for (auto* r : refs)
-			if (RestoreFloraCollisionLayer(r)) ++n;
-		g_modifiedRefs.clear();
-		return n;
-	}
-
-	void Hook_ConsoleExec(const char* a_command)
-	{
-		if (a_command) {
-			const std::string tok = FirstTokenLower(a_command);
-			if (tok == "florafix") {
-				std::string sub = GetToken(a_command, 1);
-				std::transform(sub.begin(), sub.end(), sub.begin(),
-					[](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-
-				if (sub == "clear") {
-					std::lock_guard lk(g_mutex);
-					g_modifiedRefs.clear();
-					REX::INFO("[FloraPickFix] clear: done");
-				} else if (sub == "count") {
-					std::lock_guard lk(g_mutex);
-					REX::INFO("[FloraPickFix] count: {} flora tracked", g_modifiedRefs.size());
-				} else if (sub == "scan") {
-					auto* player = RE::PlayerCharacter::GetSingleton();
-					if (player && player->GetParentCell())
-						ScanAndFixHarvested(player->GetParentCell());
-				} else if (sub == "dump") {
-					auto* player = RE::PlayerCharacter::GetSingleton();
-					if (player && player->GetParentCell())
-						DumpAllFlora(player->GetParentCell());
-				} else if (sub == "tree") {
-					auto* player = RE::PlayerCharacter::GetSingleton();
-					if (player && player->GetParentCell())
-						DumpFloraTrees(player->GetParentCell());
-				} else if (sub == "disable") {
-					auto* player = RE::PlayerCharacter::GetSingleton();
-					if (player && player->GetParentCell()) {
-						int n = DisableAllFlora(player->GetParentCell());
-						REX::INFO("[FloraPickFix] disable: removed collision on {} flora", n);
-					}
-				} else if (sub == "all") {
-					auto* player = RE::PlayerCharacter::GetSingleton();
-					if (player && player->GetParentCell()) {
-						int n = ForceAllFlora(player->GetParentCell(), RE::COL_LAYER::kNonCollidable);
-						REX::INFO("[FloraPickFix] all: forced {} flora non-collidable", n);
-					}
-				} else if (sub == "restore") {
-					int n = RestoreAllFlora();
-					REX::INFO("[FloraPickFix] restore: restored {} flora", n);
-				} else if (sub == "pick") {
-
-					auto handle = RE::Console::GetPickRef();
-					auto refPtr = handle.get();
-					auto* ref = refPtr.get();
-					if (!ref) {
-						REX::INFO("[FloraPickFix] pick: no ref selected in console");
-					} else {
-						auto* base = ref->GetObjectReference();
-						REX::INFO("[FloraPickFix] pick: ref 0x{:08X} base 0x{:08X} baseName=\"{}\" 3d={} harvested={}",
-							ref->GetFormID(),
-							base ? base->GetFormID() : 0,
-							base ? base->GetFormEditorID() : "(null)",
-							ref->Get3D() ? "Y" : "N",
-							IsHarvested(ref) ? "Y" : "N");
-						bool ok = SetFloraCollisionLayer(ref, RE::COL_LAYER::kNonCollidable, true);
-						REX::INFO("[FloraPickFix] pick: SetFloraCollisionLayer -> {}", ok ? "OK" : "FAIL");
-					}
-				} else {
-					REX::INFO("[FloraPickFix] usage: florafix [tree|disable|dump|all|restore|scan|count|clear|pick]");
-				}
-				return;
-			}
-		}
-		g_consoleDetour.Call<ConsoleExecFn>()(a_command);
-	}
-
-	void InstallConsoleHook()
-	{
-		auto consAddr = RE::ID::Console::ExecuteCommand.address();
-		if (g_consoleDetour.Install(consAddr, reinterpret_cast<std::uintptr_t>(&Hook_ConsoleExec)))
-			REX::INFO("[FloraPickFix] console hook installed");
-		else
-			REX::ERROR("[FloraPickFix] failed to hook console");
-	}
 }
 
 F4SE_PLUGIN_QUERY(const F4SE::QueryInterface* a_f4se, F4SE::PluginInfo* a_info)
@@ -591,7 +308,6 @@ F4SE_PLUGIN_LOAD(const F4SE::LoadInterface* a_f4se)
 			using M = F4SE::MessagingInterface;
 			if (a_msg->type == M::kGameDataReady) {
 				ResolveWorkshopKeywords();
-				InstallConsoleHook();
 			} else if (a_msg->type == M::kPostLoadGame) {
 				std::lock_guard lk(g_mutex);
 				g_modifiedRefs.clear();
