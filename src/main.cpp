@@ -26,11 +26,11 @@ namespace
 	void ResolveWorkshopKeywords()
 	{
 		if (g_workshopKeywordsTried) return;
-		auto* dataHandler = RE::TESDataHandler::GetSingleton();
-		if (!dataHandler) return;
-		g_workshopItemKeyword = dataHandler->LookupForm<RE::BGSKeyword>(0x00054BA6, "Fallout4.esm");
+
+		g_workshopItemKeyword = RE::TESForm::GetFormByID<RE::BGSKeyword>(0x00054BA6);
+		if (!g_workshopItemKeyword) return;
 		g_workshopKeywordsTried = true;
-		REX::INFO("[FloraPickFix] WorkshopItemKeyword lookup: {}", g_workshopItemKeyword ? "ok" : "MISSING");
+		REX::INFO("[FloraPickFix] WorkshopItemKeyword resolved");
 	}
 
 	std::recursive_mutex g_mutex;
@@ -306,9 +306,7 @@ F4SE_PLUGIN_LOAD(const F4SE::LoadInterface* a_f4se)
 	if (messaging) {
 		messaging->RegisterListener([](F4SE::MessagingInterface::Message* a_msg) {
 			using M = F4SE::MessagingInterface;
-			if (a_msg->type == M::kGameDataReady) {
-				ResolveWorkshopKeywords();
-			} else if (a_msg->type == M::kPostLoadGame) {
+			if (a_msg->type == M::kPostLoadGame) {
 				std::lock_guard lk(g_mutex);
 				g_modifiedRefs.clear();
 				REX::INFO("[FloraPickFix] post-load: tracking cleared");
