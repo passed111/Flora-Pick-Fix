@@ -6,6 +6,7 @@
 #include <Windows.h>
 #include <cctype>
 #include <cstdio>
+#include <cstring>
 #include <mutex>
 #include <unordered_map>
 #include <string>
@@ -31,6 +32,32 @@ namespace
 		if (!g_workshopItemKeyword) return;
 		g_workshopKeywordsTried = true;
 		REX::INFO("[FloraPickFix] WorkshopItemKeyword resolved");
+	}
+
+	inline constexpr REL::VariantID kHarvestEventSource{ 693088, 2193351 };
+
+	bool LooksLikeQEventSource(const std::uint8_t* a_addr)
+	{
+		constexpr std::uint8_t kPrologue[] = { 0x48, 0x83, 0xEC, 0x28 };
+		constexpr std::uint8_t kEpilogue[] = { 0x48, 0x83, 0xC4, 0x28, 0xC3 };
+		if (std::memcmp(a_addr, kPrologue, sizeof(kPrologue)) != 0) return false;
+		for (std::size_t i = sizeof(kPrologue); i + sizeof(kEpilogue) <= 0x100; ++i) {
+			if (std::memcmp(a_addr + i, kEpilogue, sizeof(kEpilogue)) == 0) return true;
+		}
+		return false;
+	}
+
+	RE::BSTEventSource<RE::TESHarvestEvent::ItemHarvested>* GetHarvestEventSource()
+	{
+		static REL::Relocation<std::uintptr_t> target{ kHarvestEventSource };
+		auto* addr = reinterpret_cast<const std::uint8_t*>(target.address());
+		if (!LooksLikeQEventSource(addr)) {
+			REX::ERROR("[FloraPickFix] harvest event source check failed @0x{:X}, sink not registered",
+				target.address());
+			return nullptr;
+		}
+		using func_t = decltype(&RE::TESHarvestEvent::ItemHarvested::GetEventSource);
+		return reinterpret_cast<func_t>(target.address())();
 	}
 
 	std::recursive_mutex g_mutex;
@@ -318,7 +345,7 @@ F4SE_PLUGIN_LOAD(const F4SE::LoadInterface* a_f4se)
 		});
 	}
 
-	auto* harvestSource = RE::TESHarvestEvent::ItemHarvested::GetEventSource();
+	auto* harvestSource = GetHarvestEventSource();
 	if (harvestSource) {
 		harvestSource->RegisterSink(&g_harvestSink);
 		REX::INFO("[FloraPickFix] harvest event sink registered");
