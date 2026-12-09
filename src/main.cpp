@@ -40,6 +40,8 @@ namespace
 		std::fclose(f);
 	}
 
+	void InstallProduce3DHook();
+
 	void ResolveWorkshopKeywords()
 	{
 		if (g_workshopKeywordsTried) return;
@@ -160,6 +162,38 @@ namespace
 		return true;
 	}
 
+	bool SyncOneTrackedRef(RE::TESObjectREFR* a_ref)
+	{
+		bool done = false;
+		__try {
+			auto* root3D = a_ref->Get3D();
+			if (root3D) {
+				RE::bhkWorld::EnableCollision(root3D, !IsHarvested(a_ref), true, true);
+				done = true;
+			}
+		} __except (EXCEPTION_EXECUTE_HANDLER) {
+		}
+		return done;
+	}
+
+	bool SyncTrackedAfterLoad()
+	{
+		std::lock_guard lk(g_mutex);
+		int done = 0;
+		int notReady = 0;
+		for (auto& it : g_modifiedRefs) {
+			if (!it.first) continue;
+			if (SyncOneTrackedRef(it.first))
+				++done;
+			else
+				++notReady;
+		}
+		if (notReady) return false;
+		REX::INFO("[FloraPickFix] post-load: resynced {} refs", done);
+		g_modifiedRefs.clear();
+		return true;
+	}
+
 	bool IsWorkshopOwned(RE::TESObjectREFR* a_ref)
 	{
 		if (!a_ref) return false;
@@ -224,6 +258,24 @@ namespace
 
 	CellAttachSink g_cellAttachSink;
 
+	bool g_resyncPending = false;
+
+	class LoadDoneSink :
+		public RE::BSTEventSink<RE::MenuOpenCloseEvent>
+	{
+	public:
+		RE::BSEventNotifyControl ProcessEvent(
+			const RE::MenuOpenCloseEvent& a_evt,
+			RE::BSTEventSource<RE::MenuOpenCloseEvent>*) override
+		{
+			if (!g_resyncPending || a_evt.opening) return RE::BSEventNotifyControl::kContinue;
+			if (SyncTrackedAfterLoad()) g_resyncPending = false;
+			return RE::BSEventNotifyControl::kContinue;
+		}
+	};
+
+	LoadDoneSink g_loadDoneSink;
+
 	void RegisterEventSinks()
 	{
 		auto* harvestSource = GetHarvestEventSource();
@@ -235,6 +287,7 @@ namespace
 		REX::INFO("[FloraPickFix] harvest event sink registered");
 		} else {
 		REX::ERROR("[FloraPickFix] failed to get harvest event source");
+
 		}
 
 		LogStep("load: before attach source");
@@ -246,8 +299,178 @@ namespace
 		} else {
 		REX::ERROR("[FloraPickFix] failed to get cell attach/detach event source");
 		}
+
+		if (auto* ui = RE::UI::GetSingleton()) {
+			ui->GetEventSource<RE::MenuOpenCloseEvent>()->RegisterSink(&g_loadDoneSink);
+			REX::INFO("[FloraPickFix] menu open/close sink registered");
+		} else {
+			REX::ERROR("[FloraPickFix] failed to get UI singleton");
+		}
+
+		InstallProduce3DHook();
 	}
 
+	struct Detour
+	{
+		void* m_trampoline = nullptr;
+
+		bool Install(std::uintptr_t a_target, std::uintptr_t a_hook, std::size_t a_len)
+		{
+			if (a_len < 14 || a_len > 20) return false;
+
+			std::byte original[20]{};
+			std::memcpy(original, reinterpret_cast<void*>(a_target), a_len);
+
+			auto& tramp = REL::GetTrampoline();
+			m_trampoline = tramp.allocate(a_len + 14);
+			if (!m_trampoline) return false;
+			std::memcpy(m_trampoline, original, a_len);
+
+			{
+				auto* tail = static_cast<std::uint8_t*>(m_trampoline) + a_len;
+				tail[0] = 0xFF;
+				tail[1] = 0x25;
+				*reinterpret_cast<std::uint32_t*>(tail + 2) = 0;
+				*reinterpret_cast<std::uint64_t*>(tail + 6) = a_target + a_len;
+			}
+
+			std::byte patch[20]{};
+			patch[0] = static_cast<std::byte>(0xFF);
+			patch[1] = static_cast<std::byte>(0x25);
+			*reinterpret_cast<std::uint32_t*>(patch + 2) = 0;
+			*reinterpret_cast<std::uint64_t*>(patch + 6) = a_hook;
+			for (std::size_t i = 14; i < a_len; ++i) patch[i] = static_cast<std::byte>(0x90);
+
+			DWORD oldProtect = 0;
+			if (!VirtualProtect(reinterpret_cast<void*>(a_target), a_len, PAGE_EXECUTE_READWRITE, &oldProtect))
+				return false;
+			std::memcpy(reinterpret_cast<void*>(a_target), patch, a_len);
+			VirtualProtect(reinterpret_cast<void*>(a_target), a_len, oldProtect, &oldProtect);
+			FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<void*>(a_target), a_len);
+			return true;
+		}
+
+		template <class F>
+		F* Call() const { return reinterpret_cast<F*>(m_trampoline); }
+	};
+
+	std::size_t PrologueLen(const std::uint8_t* p)
+	{
+		std::size_t n = 0;
+		while (n < 14) {
+			const std::uint8_t b = p[n];
+			if (b == 0x55 || b == 0x56 || b == 0x57 || b == 0x53 || b == 0x54) {
+				n += 1;
+			} else if (b == 0x48 && p[n + 1] == 0x89 && p[n + 3] == 0x24) {
+				n += 5;
+			} else if (b == 0x48 && p[n + 1] == 0x83 && p[n + 2] == 0xEC) {
+				n += 4;
+			} else if (b == 0x48 && p[n + 1] == 0x8B && p[n + 2] == 0x81) {
+				n += 7;
+			} else if (b == 0x41 && p[n + 1] == 0x0F && p[n + 2] == 0xB6) {
+				n += 4;
+			} else {
+				return 0;
+			}
+		}
+		return n;
+	}
+
+	using UpdateProduce3DFn = void(RE::TESObjectREFR*, RE::NiAVObject*, bool);
+	Detour g_produce3dDetour;
+	UpdateProduce3DFn* g_origUpdateProduce3D = nullptr;
+
+	void Hook_UpdateProduce3D(RE::TESObjectREFR* a_ref, RE::NiAVObject* a_root, bool a_queued)
+	{
+		if (g_origUpdateProduce3D)
+			g_origUpdateProduce3D(a_ref, a_root, a_queued);
+
+		__try {
+			if (a_ref && a_root) {
+				const bool harvested = (a_ref->GetFormFlags() & 0x2000) != 0;
+				RE::bhkWorld::EnableCollision(a_root, !harvested, true, true);
+			}
+		} __except (EXCEPTION_EXECUTE_HANDLER) {
+		}
+	}
+
+	std::uintptr_t FindUpdateProduce3D()
+	{
+		__try {
+			auto* module = reinterpret_cast<std::uint8_t*>(GetModuleHandleW(nullptr));
+			if (!module) return 0;
+			auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(module);
+			if (dos->e_magic != IMAGE_DOS_SIGNATURE) return 0;
+			auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(module + dos->e_lfanew);
+			if (nt->Signature != IMAGE_NT_SIGNATURE) return 0;
+
+			const std::uint8_t* text = nullptr;
+			std::size_t          textSize = 0;
+			const auto*          sec = IMAGE_FIRST_SECTION(nt);
+			for (unsigned i = 0; i < nt->FileHeader.NumberOfSections; ++i, ++sec) {
+				if (!(sec->Characteristics & IMAGE_SCN_MEM_EXECUTE)) continue;
+				text = module + sec->VirtualAddress;
+				textSize = sec->Misc.VirtualSize;
+				break;
+			}
+			if (!text || textSize < 0x1000) return 0;
+
+			constexpr std::uint8_t kCprd[] = { 0xBA, 0x43, 0x50, 0x52, 0x44 };
+			for (std::size_t i = 0; i + sizeof(kCprd) <= textSize; ++i) {
+				if (text[i] != kCprd[0]) continue;
+				if (std::memcmp(text + i, kCprd, sizeof(kCprd)) != 0) continue;
+
+				const std::size_t limit = (i + 0x200 < textSize - 5) ? i + 0x200 : textSize - 5;
+				for (std::size_t k = i; k < limit; ++k) {
+					if (text[k] != 0xE8) continue;
+					std::int32_t rel = 0;
+					std::memcpy(&rel, text + k + 1, sizeof(rel));
+					const std::ptrdiff_t off = static_cast<std::ptrdiff_t>(k) + 5 + rel;
+					if (off < 0 || static_cast<std::size_t>(off) + 16 > textSize) continue;
+					const auto* target = text + off;
+					if (target[0] == 0x48 && target[1] == 0x85 && target[2] == 0xD2 &&
+						target[3] == 0x0F && target[4] == 0x84) {
+						return reinterpret_cast<std::uintptr_t>(target);
+					}
+				}
+			}
+			return 0;
+		} __except (EXCEPTION_EXECUTE_HANDLER) {
+			return 0;
+		}
+	}
+
+	void InstallProduce3DHook()
+	{
+		const auto entry = FindUpdateProduce3D();
+		if (!entry) {
+			REX::ERROR("[FloraPickFix] UpdateProduce3D not found, collision sync disabled");
+			LogStep("hook: produce3d not found");
+			return;
+		}
+		const auto* head = reinterpret_cast<const std::uint8_t*>(entry);
+		if (!(head[0] == 0x48 && head[1] == 0x85 && head[2] == 0xD2 && head[3] == 0x0F && head[4] == 0x84)) {
+			REX::ERROR("[FloraPickFix] unexpected UpdateProduce3D entry @0x{:X}", entry);
+			LogStep("hook: bad entry");
+			return;
+		}
+
+		const auto target = entry + 9;
+		const auto len = PrologueLen(reinterpret_cast<const std::uint8_t*>(target));
+		if (!len) {
+			REX::ERROR("[FloraPickFix] unexpected UpdateProduce3D prologue @0x{:X}", target);
+			LogStep("hook: bad prologue");
+			return;
+		}
+		if (g_produce3dDetour.Install(target, reinterpret_cast<std::uintptr_t>(&Hook_UpdateProduce3D), len)) {
+			g_origUpdateProduce3D = g_produce3dDetour.Call<UpdateProduce3DFn>();
+			REX::INFO("[FloraPickFix] UpdateProduce3D hooked @0x{:X} ({} bytes)", target, len);
+			LogStep("hook: produce3d installed");
+		} else {
+			REX::ERROR("[FloraPickFix] failed to hook UpdateProduce3D");
+			LogStep("hook: produce3d install failed");
+		}
+	}
 }
 
 F4SE_PLUGIN_QUERY(const F4SE::QueryInterface* a_f4se, F4SE::PluginInfo* a_info)
@@ -290,13 +513,10 @@ F4SE_PLUGIN_LOAD(const F4SE::LoadInterface* a_f4se)
 				RegisterEventSinks();
 				LogStep("game data ready: sinks done");
 			} else if (a_msg->type == M::kPostLoadGame) {
-				std::lock_guard lk(g_mutex);
-				g_modifiedRefs.clear();
-				REX::INFO("[FloraPickFix] post-load: tracking cleared");
+				g_resyncPending = true;
 			}
 		});
 	}
 
-	LogStep("load: before harvest source");
 	return true;
 }
