@@ -24,21 +24,7 @@ namespace
 	RE::BGSKeyword* g_workshopItemKeyword = nullptr;
 	bool            g_workshopKeywordsTried = false;
 
-	void LogStep(const char* a_step)
-	{
-		wchar_t exePath[MAX_PATH]{};
-		if (!GetModuleFileNameW(nullptr, exePath, MAX_PATH)) return;
-		std::wstring path(exePath);
-		const auto pos = path.find_last_of(L"\\/");
-		if (pos == std::wstring::npos) return;
-		path = path.substr(0, pos + 1) + L"Data\\F4SE\\Logs\\FloraPickFix.steps.log";
-
-		FILE* f = nullptr;
-		if (_wfopen_s(&f, path.c_str(), L"a") != 0 || !f) return;
-		std::fprintf(f, "%s\n", a_step);
-		std::fflush(f);
-		std::fclose(f);
-	}
+	void LogStep(const char* ) {}
 
 	void InstallProduce3DHook();
 
@@ -49,7 +35,7 @@ namespace
 		g_workshopItemKeyword = RE::TESForm::GetFormByID<RE::BGSKeyword>(0x00054BA6);
 		if (!g_workshopItemKeyword) return;
 		g_workshopKeywordsTried = true;
-		REX::INFO("[FloraPickFix] WorkshopItemKeyword resolved");
+
 	}
 
 	inline constexpr REL::VariantID kHarvestEventSource{ 693088, 2193351 };
@@ -189,7 +175,7 @@ namespace
 				++notReady;
 		}
 		if (notReady) return false;
-		REX::INFO("[FloraPickFix] post-load: resynced {} refs", done);
+
 		g_modifiedRefs.clear();
 		return true;
 	}
@@ -211,8 +197,7 @@ namespace
 		if (workshop && !g_cfgAffectWorkshop) return;
 
 		if (SetFloraCollisionLayer(a_ref)) {
-			REX::INFO("[FloraPickFix] harvested 0x{:08X} -> collision disabled{}",
-				a_ref->GetFormID(), workshop ? " (workshop)" : "");
+
 		}
 	}
 
@@ -249,8 +234,7 @@ namespace
 			if (IsWorkshopOwned(ref) && !g_cfgAffectWorkshop)
 				return RE::BSEventNotifyControl::kContinue;
 			if (SetFloraCollisionLayer(ref)) {
-				REX::INFO("[FloraPickFix] attach: re-disabled collision on harvested 0x{:08X}",
-					ref->GetFormID());
+
 			}
 			return RE::BSEventNotifyControl::kContinue;
 		}
@@ -387,8 +371,11 @@ namespace
 
 		__try {
 			if (a_ref && a_root) {
-				const bool harvested = (a_ref->GetFormFlags() & 0x2000) != 0;
-				RE::bhkWorld::EnableCollision(a_root, !harvested, true, true);
+				bool strip = (a_ref->GetFormFlags() & 0x2000) != 0;
+
+				if (strip && !g_cfgAffectWorkshop && IsWorkshopOwned(a_ref))
+					strip = false;
+				RE::bhkWorld::EnableCollision(a_root, !strip, true, true);
 			}
 		} __except (EXCEPTION_EXECUTE_HANDLER) {
 		}
