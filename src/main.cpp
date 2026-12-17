@@ -148,38 +148,6 @@ namespace
 		return true;
 	}
 
-	bool SyncOneTrackedRef(RE::TESObjectREFR* a_ref)
-	{
-		bool done = false;
-		__try {
-			auto* root3D = a_ref->Get3D();
-			if (root3D) {
-				RE::bhkWorld::EnableCollision(root3D, !IsHarvested(a_ref), true, true);
-				done = true;
-			}
-		} __except (EXCEPTION_EXECUTE_HANDLER) {
-		}
-		return done;
-	}
-
-	bool SyncTrackedAfterLoad()
-	{
-		std::lock_guard lk(g_mutex);
-		int done = 0;
-		int notReady = 0;
-		for (auto& it : g_modifiedRefs) {
-			if (!it.first) continue;
-			if (SyncOneTrackedRef(it.first))
-				++done;
-			else
-				++notReady;
-		}
-		if (notReady) return false;
-
-		g_modifiedRefs.clear();
-		return true;
-	}
-
 	bool IsWorkshopOwned(RE::TESObjectREFR* a_ref)
 	{
 		if (!a_ref) return false;
@@ -242,24 +210,6 @@ namespace
 
 	CellAttachSink g_cellAttachSink;
 
-	bool g_resyncPending = false;
-
-	class LoadDoneSink :
-		public RE::BSTEventSink<RE::MenuOpenCloseEvent>
-	{
-	public:
-		RE::BSEventNotifyControl ProcessEvent(
-			const RE::MenuOpenCloseEvent& a_evt,
-			RE::BSTEventSource<RE::MenuOpenCloseEvent>*) override
-		{
-			if (!g_resyncPending || a_evt.opening) return RE::BSEventNotifyControl::kContinue;
-			if (SyncTrackedAfterLoad()) g_resyncPending = false;
-			return RE::BSEventNotifyControl::kContinue;
-		}
-	};
-
-	LoadDoneSink g_loadDoneSink;
-
 	void RegisterEventSinks()
 	{
 		auto* harvestSource = GetHarvestEventSource();
@@ -282,13 +232,6 @@ namespace
 		REX::INFO("[FloraPickFix] cell attach/detach sink registered");
 		} else {
 		REX::ERROR("[FloraPickFix] failed to get cell attach/detach event source");
-		}
-
-		if (auto* ui = RE::UI::GetSingleton()) {
-			ui->GetEventSource<RE::MenuOpenCloseEvent>()->RegisterSink(&g_loadDoneSink);
-			REX::INFO("[FloraPickFix] menu open/close sink registered");
-		} else {
-			REX::ERROR("[FloraPickFix] failed to get UI singleton");
 		}
 
 		InstallProduce3DHook();
@@ -500,7 +443,8 @@ F4SE_PLUGIN_LOAD(const F4SE::LoadInterface* a_f4se)
 				RegisterEventSinks();
 				LogStep("game data ready: sinks done");
 			} else if (a_msg->type == M::kPostLoadGame) {
-				g_resyncPending = true;
+				std::lock_guard lk(g_mutex);
+				g_modifiedRefs.clear();
 			}
 		});
 	}
